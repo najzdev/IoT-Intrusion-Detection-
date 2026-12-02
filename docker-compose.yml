@@ -1,0 +1,245 @@
+# Real-Time IoT Intrusion Detection System
+#   producer -> Kafka(flux_reseau) -> Spark Structured Streaming (+ MLlib RF)
+#   -> Hudi Bronze / Silver / Gold -> PostgreSQL serving layer -> Grafana
+#   Airflow DAG: periodic retraining + Spark SQL security reports
+name: iot-rtids
+
+x-common-env: &common-env
+  TZ: UTC
+  KAFKA_BOOTSTRAP: kafka:9092
+  KAFKA_TOPIC: flux_reseau
+  LAKEHOUSE: /lakehouse
+  PG_HOST: postgres
+  PG_PORT: "5432"
+  PG_DB: iot
+  PG_USER: ${POSTGRES_USER:-iot}
+  PG_PASSWORD: ${POSTGRES_PASSWORD:-iotids_secret}
+  DATASET_PATH: ${DATASET_PATH:-/data/sample/ton_iot_sample.csv}
+  DATASET: ${DATASET:-auto}
+
+services:
+  # ---------------------------------------------------------------- Kafka
+  kafka:
+    image: apache/kafka:3.9.0
+    container_name: iot-kafka
+    hostname: kafka
+    ports:
+      - "29092:29092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_RETENTION_HOURS: 24
+      KAFKA_HEAP_OPTS: -Xmx512m -Xms256m
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+
+  kafka-init:
+    image: apache/kafka:3.9.0
+    depends_on:
+      kafka: { condition: service_healthy }
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - >
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists
+        --topic flux_reseau --partitions 3 --replication-factor 1
+        --config retention.ms=86400000 &&
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic flux_reseau
+    restart: "no"
+
+  # ----------------------------------------------------- Serving database
+  postgres:
+    image: postgres:16-alpine
+    container_name: iot-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-iot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-iotids_secret}
+      POSTGRES_DB: iot
+      GRAFANA_DB_PASSWORD: ${GRAFANA_DB_PASSWORD:-grafana_ro}
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./sql:/docker-entrypoint-initdb.d:ro,z
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d iot"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # ------------------------------------------------------ Spark + MLlib
+  # One-shot job: make sure a dataset exists and train the first model so the
+  # streaming job can score from the very first micro-batch.
+  model-bootstrap:
+    build:
+      context: .
+      dockerfile: docker/spark/Dockerfile
+    image: iot-ids-spark:latest
+    environment: *common-env
+    volumes:
+      - lakehouse:/lakehouse
+      - ./data:/data:z
+    depends_on:
+      postgres: { condition: service_healthy }
+    command: ["bash", "/opt/iot-ids/scripts/bootstrap_model.sh"]
+    restart: "no"
+
+  spark-streaming:
+    image: iot-ids-spark:latest
+    container_name: iot-spark-streaming
+    environment:
+      <<: *common-env
+      TRIGGER_SECONDS: ${TRIGGER_SECONDS:-10}
+      MAX_OFFSETS_PER_TRIGGER: ${MAX_OFFSETS_PER_TRIGGER:-20000}
+    volumes:
+      - lakehouse:/lakehouse
+    ports:
+      - "4040:4040"
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+      model-bootstrap: { condition: service_completed_successfully }
+      postgres: { condition: service_healthy }
+    command:
+      - spark-submit
+      - --master
+      - local[*]
+      - --driver-memory
+      - ${SPARK_DRIVER_MEMORY:-2g}
+      - /opt/iot-ids/spark/streaming_pipeline.py
+    restart: unless-stopped
+
+  # ------------------------------------------------------------ Producer
+  producer:
+    build:
+      context: .
+      dockerfile: docker/producer/Dockerfile
+    image: iot-ids-producer:latest
+    container_name: iot-producer
+    environment: *common-env
+    volumes:
+      - ./data:/data:ro,z
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+      model-bootstrap: { condition: service_completed_successfully }
+    command:
+      - python
+      - -m
+      - producer.producer
+      - --rate
+      - "${REPLAY_RATE:-300}"
+      - --loop
+      - --exclude-bootstrap
+    restart: unless-stopped
+
+  # ------------------------------------------------------------- Airflow
+  # Runs batch Spark jobs as sibling containers (DockerOperator) through a
+  # read-limited Docker socket proxy.
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy:0.3.0
+    container_name: iot-docker-proxy
+    environment:
+      CONTAINERS: 1
+      IMAGES: 1
+      NETWORKS: 1
+      POST: 1
+      DELETE: 1
+    volumes:
+      - ${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock:ro
+    security_opt:
+      - label=disable
+
+  airflow:
+    image: apache/airflow:2.10.5-python3.11
+    container_name: iot-airflow
+    depends_on:
+      postgres: { condition: service_healthy }
+      docker-proxy: { condition: service_started }
+    environment:
+      <<: *common-env
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-iot}:${POSTGRES_PASSWORD:-iotids_secret}@postgres:5432/airflow
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-change-me-iot-ids}
+      AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: 30
+      AIRFLOW_CONN_IOT_PG: postgresql://${POSTGRES_USER:-iot}:${POSTGRES_PASSWORD:-iotids_secret}@postgres:5432/iot
+      IOT_DOCKER_URL: tcp://docker-proxy:2375
+      IOT_SPARK_IMAGE: iot-ids-spark:latest
+      IOT_DOCKER_NETWORK: rtids-net
+      IOT_LAKEHOUSE_VOLUME: rtids_lakehouse
+      _AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-admin}
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:ro,z
+    ports:
+      - "8080:8080"
+    command:
+      - bash
+      - -c
+      - |
+        airflow db migrate &&
+        airflow users create --role Admin --username admin --password "$${_AIRFLOW_ADMIN_PASSWORD}" \
+          --firstname SOC --lastname Admin --email admin@example.com || true
+        airflow scheduler &
+        exec airflow webserver
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:8080/health || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+    restart: unless-stopped
+
+  # ------------------------------------------------------------- Grafana
+  grafana:
+    image: grafana/grafana:11.3.1
+    container_name: iot-grafana
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/iot_ids.json
+      GF_USERS_DEFAULT_THEME: dark
+      GF_AUTH_ANONYMOUS_ENABLED: "true"      # read-only wall-screen access for analysts
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GRAFANA_DB_PASSWORD: ${GRAFANA_DB_PASSWORD:-grafana_ro}
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro,z
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro,z
+    ports:
+      - "3000:3000"
+    restart: unless-stopped
+
+  # ------------------------------------------------- Optional: Kafka UI
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    profiles: ["ui"]
+    depends_on:
+      kafka: { condition: service_healthy }
+    environment:
+      KAFKA_CLUSTERS_0_NAME: iot-ids
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+    ports:
+      - "8081:8080"
+
+volumes:
+  lakehouse:
+    name: rtids_lakehouse
+  pgdata:
+  grafana-data:
+
+networks:
+  default:
+    name: rtids-net

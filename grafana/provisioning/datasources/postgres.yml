@@ -1,0 +1,16 @@
+apiVersion: 1
+datasources:
+  - name: IoT-IDS PostgreSQL
+    uid: iotids-pg
+    type: grafana-postgresql-datasource
+    url: postgres:5432
+    user: grafana_ro
+    isDefault: true
+    jsonData:
+      database: iot
+      sslmode: disable
+      postgresVersion: 1600
+      timescaledb: false
+      timeInterval: 1m
+    secureJsonData:
+      password: $GRAFANA_DB_PASSWORD
