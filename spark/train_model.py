@@ -55,8 +55,15 @@ def evaluate(model, test):
     pred = model.transform(test).select("label", "prediction").cache()
     m = {name: round(EVALUATOR.evaluate(pred, {EVALUATOR.metricName: name}), 4)
          for name in ("accuracy", "f1", "weightedPrecision", "weightedRecall")}
+    # Spark's *ByLabel metrics throw "key not found" for a class that has no row
+    # in the test set (e.g. a retraining window without any scan), so such
+    # classes are reported as null instead of crashing the whole run.
+    present = {int(r["label"]) for r in pred.select("label").distinct().collect()}
     per_class = {}
     for i, c in enumerate(CLASSES):
+        if i not in present:
+            per_class[c] = {"precision": None, "recall": None, "f1": None}
+            continue
         per_class[c] = {
             k: round(EVALUATOR.evaluate(pred, {EVALUATOR.metricName: metric, EVALUATOR.metricLabel: float(i)}), 4)
             for k, metric in (("precision", "precisionByLabel"), ("recall", "recallByLabel"), ("f1", "fMeasureByLabel"))
