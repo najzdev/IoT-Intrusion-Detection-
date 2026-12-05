@@ -1,0 +1,9 @@
+# Test dependencies (the runtime images install their own, see docker/).
+pytest>=7.4
+# Spark tests (tests/test_spark_common.py) - same Spark version as docker/spark/Dockerfile.
+# Need Java 8, 11 or 17 on the machine; skipped automatically when pyspark is missing.
+pyspark==3.5.3
+# pyspark.ml needs these; pinned like docker/spark/Dockerfile.
+numpy==1.24.4
+pandas==2.0.3
+pyarrow==14.0.2
