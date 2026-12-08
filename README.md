@@ -103,6 +103,7 @@ The first Gold rows appear about 1–2 minutes after start.
 
 Useful commands:
 
+
 ```bash
 make logs          # follow streaming + producer logs
 make retrain       # trigger the DAG with {"force_retrain": true}
