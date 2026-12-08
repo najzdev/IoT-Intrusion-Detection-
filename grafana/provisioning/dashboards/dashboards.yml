@@ -1,0 +1,10 @@
+apiVersion: 1
+providers:
+  - name: iot-ids
+    folder: IoT Security
+    type: file
+    disableDeletion: true
+    allowUiUpdates: true
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards
